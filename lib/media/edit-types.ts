@@ -553,7 +553,7 @@ export function fillTrackDefaults(
 
   // Proportionally scale video/image clip trims to align with audio/target timing when requested
   if (options?.adjustToAudioTiming && videoTrackCount > 0) {
-    const mgDurTotal = mappedTracks.reduce((sum, t) => {
+    const mgDurTotal = mappedTracks.reduce<number>((sum, t) => {
       if (isRecord(t) && t.kind === 'mg' && typeof t.duration === 'number') {
         return sum + t.duration;
       }
