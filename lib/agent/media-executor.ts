@@ -1,5 +1,6 @@
 import { isAbortError, type GeminiStatusEvent } from '@/lib/ai/gemini-client';
 import { extractJsonFromText } from '@/lib/ai/plan-schema';
+import { parseTargetDurationSeconds } from '@/lib/agent/intent';
 import type { RouteTurnResult } from '@/lib/agent/media-router';
 import {
   getEditSpecCache,
@@ -63,7 +64,7 @@ export const CHAT_ANALYSIS_BUDGET = {
   imageMaxSide: 768,
   jpegQuality: 0.7,
   maxTotalMediaParts: 12,
-  maxAudioSeconds: 90,
+  maxAudioSeconds: MAX_TIMELINE_SECONDS,
   maxAudioBytes: 5 * 1024 * 1024,
 } as const;
 
@@ -180,14 +181,9 @@ function resolveEditFormat(
 }
 
 function parseTargetSecondsFromPrompt(prompt: string): number | null {
-  const match =
-    /(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|সেকেন্ড)(?![\p{L}\p{M}\p{N}_])/iu.exec(
-      prompt
-    );
-  if (!match) return null;
-  const val = Number(match[1]);
-  if (!Number.isFinite(val) || val <= 0) return null;
-  return Math.max(3, Math.min(MAX_TIMELINE_SECONDS, Math.round(val)));
+  const parsed = parseTargetDurationSeconds(prompt, MAX_TIMELINE_SECONDS, 3);
+  if (parsed === null) return null;
+  return Math.max(3, Math.min(MAX_TIMELINE_SECONDS, Math.round(parsed)));
 }
 
 function resolveTargetSeconds(
@@ -202,22 +198,28 @@ function resolveTargetSeconds(
     return explicit;
   }
 
-  const voiceoverIds = new Set(
-    (analysis?.items ?? [])
-      .filter((item) => item.audioRole === 'voiceover')
-      .map((item) => item.mediaId)
+  const refSet = new Set(referenceIds);
+  const audioRoleById = new Map(
+    (analysis?.items ?? []).map((item) => [item.mediaId, item.audioRole])
   );
-  const voiceoverRecord = mediaRecords.find(
+  const audioCandidates = mediaRecords.filter(
     (r) =>
       r.kind === 'audio' &&
-      voiceoverIds.has(r.id) &&
+      !refSet.has(r.id) &&
       typeof r.duration === 'number' &&
+      Number.isFinite(r.duration) &&
       r.duration > 0
   );
-  if (voiceoverRecord?.duration) {
+
+  const primaryAudioRecord =
+    audioCandidates.find((r) => audioRoleById.get(r.id) === 'voiceover') ??
+    audioCandidates.find((r) => audioRoleById.get(r.id) !== 'sfx') ??
+    audioCandidates[0];
+
+  if (primaryAudioRecord?.duration) {
     return Math.min(
       MAX_TIMELINE_SECONDS,
-      Math.max(3, Math.ceil(voiceoverRecord.duration))
+      Math.max(1, Math.ceil(primaryAudioRecord.duration))
     );
   }
 
@@ -225,7 +227,6 @@ function resolveTargetSeconds(
     return Math.min(MAX_TIMELINE_SECONDS, existingSpec.totalSeconds);
   }
 
-  const refSet = new Set(referenceIds);
   let timelineSum = 0;
   for (const rec of mediaRecords) {
     if (refSet.has(rec.id)) continue;
@@ -245,7 +246,7 @@ function resolveTargetSeconds(
   if (timelineSum < 8) {
     return Math.max(3, Math.round(timelineSum * 10) / 10);
   }
-  return Math.min(45, Math.round(timelineSum));
+  return Math.min(MAX_TIMELINE_SECONDS, Math.round(timelineSum));
 }
 
 function toAnalyzerInputItems(

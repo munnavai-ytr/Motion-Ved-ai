@@ -37,8 +37,8 @@ COLOR:
 
 AUDIO & VOICEOVER:
 - Include an AudioTrack for uploaded audio files (voiceover, music, sfx).
-- If an audio item has audioRole="voiceover": set its AudioTrack volume to 1.0, set totalSeconds to cover the voiceover duration (up to 300s), and keep any background music AudioTrack volume <= 0.2.
-- If an audio item is music (audioRole="music"): set volume to 0.35 (or <= 0.2 if a voiceover is present).
+- If an audio item has kind="audio" or audioRole="voiceover": set its AudioTrack volume to 1.0, set totalSeconds to Math.min(300, Math.ceil(audio.duration)) unless the user explicitly asked for another length, distribute VideoTrack/image trim durations proportionally to match the voice/audio timing, and keep any background music AudioTrack volume <= 0.2.
+- If an audio item is music (audioRole="music") without voiceover: set totalSeconds to match the requested or audio length (up to 300s) and set volume to 0.35 (or <= 0.2 if a voiceover is present).
 - If no audio file is uploaded, omit AudioTracks unless original clip audio (VideoTrack.volume) is desired.
 
 MGTrack (HYBRID MOTION GRAPHICS):

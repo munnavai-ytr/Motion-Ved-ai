@@ -48,9 +48,9 @@ import {
 
 export const DEFAULT_KIT_FPS = VIDEO_FPS;
 export const TRANSITION_OVERLAP_FRAMES = 14;
-export const MAX_KIT_SCENES = 12;
+export const MAX_KIT_SCENES = 20;
 export const MIN_SCENE_DUR_SEC = 1.5;
-export const MAX_SCENE_DUR_SEC = 15;
+export const MAX_SCENE_DUR_SEC = 60;
 
 export const ANIM_IN_VALUES: readonly AnimInPreset[] = [
   'fade',

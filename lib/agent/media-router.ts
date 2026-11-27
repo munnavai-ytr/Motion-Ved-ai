@@ -4,12 +4,17 @@ import {
 } from '@/lib/ai/gemini-client';
 import { callGeminiWithPolicy } from '@/lib/ai/gemini-policy';
 import { extractJsonFromText } from '@/lib/ai/plan-schema';
-import { isBengaliText } from '@/lib/agent/intent';
+import {
+  hasExplicitDeferralIntent,
+  hasReferenceUploadPhrase,
+  isBengaliText,
+} from '@/lib/agent/intent';
 import {
   isKitVideoMessage,
   isLegacyVideoMessage,
   isMediaVideoMessage,
   type ChatMessage,
+  type ComposerForcedMode,
   type MediaKind,
 } from '@/lib/types';
 
@@ -26,6 +31,7 @@ export interface RouteTurnParams {
   currentAttachments: ReadonlyArray<RouterAttachmentInput>;
   messages: ReadonlyArray<ChatMessage>;
   useMediaEnabled: boolean;
+  forcedMode?: ComposerForcedMode;
   apiKey?: string;
   modelName?: string;
   backupModelName?: string;
@@ -38,6 +44,7 @@ export interface RouteTurnResult {
   reason: string;
   useFootage: boolean;
   referenceOnly: boolean;
+  deferredReference?: boolean;
   editExisting: boolean;
   targetMediaVideoId?: string;
   referenceMediaIds: string[];
@@ -138,14 +145,20 @@ export async function routeTurn(
 ): Promise<RouteTurnResult> {
   const text = params.userText.trim();
   const isBn = isBengaliText(text);
+  const forcedMode = params.forcedMode ?? 'agent';
   const visualAttachments = params.currentAttachments.filter(
     (a) => a.kind === 'video' || a.kind === 'image'
   );
   const hasVisualAttachments = visualAttachments.length > 0;
+  const hasAudioAttachments = params.currentAttachments.some(
+    (a) => a.kind === 'audio'
+  );
 
   let latestMediaVideoId: string | undefined;
   let latestMediaCreatedAt = -1;
   let latestMotionCreatedAt = -1;
+  const priorReferenceIds = new Set<string>();
+  const priorTimelineMediaIds = new Set<string>();
 
   for (const msg of params.messages) {
     if (isMediaVideoMessage(msg) && msg.createdAt >= latestMediaCreatedAt) {
@@ -157,12 +170,159 @@ export async function routeTurn(
       msg.createdAt >= latestMotionCreatedAt
     ) {
       latestMotionCreatedAt = msg.createdAt;
+    } else if (msg.type === 'user_text') {
+      if (msg.referenceMediaIds) {
+        for (const refId of msg.referenceMediaIds) {
+          priorReferenceIds.add(refId);
+        }
+      }
+      if (msg.attachments) {
+        const msgRefSet = new Set(msg.referenceMediaIds ?? []);
+        for (const att of msg.attachments) {
+          if (
+            (att.kind === 'video' || att.kind === 'image') &&
+            !msgRefSet.has(att.mediaId)
+          ) {
+            priorTimelineMediaIds.add(att.mediaId);
+          }
+        }
+      }
     }
   }
 
+  for (const refId of priorReferenceIds) {
+    priorTimelineMediaIds.delete(refId);
+  }
+
   const hasExistingMediaVideo = latestMediaCreatedAt >= 0;
+  const hasPriorTimelineMedia = priorTimelineMediaIds.size > 0;
   const mediaVideoIsLatest =
     hasExistingMediaVideo && latestMediaCreatedAt >= latestMotionCreatedAt;
+
+  // Explicit Composer @-Mention Modes take highest priority
+  if (forcedMode === 'chat') {
+    return {
+      route: 'reply',
+      reason: isBn
+        ? '@Chat মোড সক্রিয় — শুধু কথোপকথন ও পরিকল্পনা মোডে উত্তর দিচ্ছি।'
+        : '@Chat mode active — responding in discussion and planning mode only.',
+      useFootage: false,
+      referenceOnly: false,
+      deferredReference: false,
+      editExisting: false,
+      referenceMediaIds: [],
+      usedAiClassifier: false,
+    };
+  }
+
+  if (forcedMode === 'reference') {
+    const refIds = params.currentAttachments.map((a) => a.mediaId);
+    return {
+      route: 'reply',
+      reason: isBn
+        ? '@Reference মোড সক্রিয় — সংযুক্ত ফাইলগুলো রেফারেন্স হিসেবে বিশ্লেষণ করে মনে রাখছি, এখনই এডিট শুরু করছি না।'
+        : '@Reference mode active — analyzing attached media as reference only and waiting for your script or footage.',
+      useFootage: false,
+      referenceOnly: true,
+      deferredReference: true,
+      editExisting: false,
+      referenceMediaIds: refIds,
+      usedAiClassifier: false,
+    };
+  }
+
+  if (forcedMode === 'motion') {
+    return {
+      route: 'motion',
+      reason: isBn
+        ? '@Motion মোড সক্রিয় — মোশন গ্রাফিক্স ডিরেক্টরে পাঠানো হচ্ছে।'
+        : '@Motion mode active — routing directly to Motion Graphics generation.',
+      useFootage: false,
+      referenceOnly: hasVisualAttachments,
+      editExisting: false,
+      referenceMediaIds: visualAttachments.map((a) => a.mediaId),
+      usedAiClassifier: false,
+    };
+  }
+
+  if (forcedMode === 'editor') {
+    const hybrid = hasHybridIntent(text);
+    const localRefIds =
+      hasVisualAttachments && hasReferenceIntent(text)
+        ? pickReferenceIdsFromText(text, visualAttachments)
+        : [];
+    const mergedRefIds = Array.from(
+      new Set([...priorReferenceIds, ...localRefIds])
+    );
+    const hasNewTimelineVisuals = visualAttachments.some(
+      (a) => !localRefIds.includes(a.mediaId)
+    );
+    const shouldEditExisting = !hasNewTimelineVisuals && hasExistingMediaVideo;
+
+    return {
+      route: hybrid ? 'hybrid' : 'media',
+      reason: isBn
+        ? '@Editor মোড সক্রিয় — মিডিয়া এডিটিং পাইপলাইনে কাজ শুরু করছি।'
+        : '@Editor mode active — running the media/audio editing pipeline.',
+      useFootage: true,
+      referenceOnly: localRefIds.length > 0,
+      editExisting: shouldEditExisting,
+      ...(shouldEditExisting && latestMediaVideoId
+        ? { targetMediaVideoId: latestMediaVideoId }
+        : {}),
+      referenceMediaIds: mergedRefIds,
+      usedAiClassifier: false,
+    };
+  }
+
+  // Rule 0 (Smart Deferral & Reference-Only Guard): Never build/edit prematurely when user says to wait, defer, or only share a reference
+  const explicitDeferral = hasExplicitDeferralIntent(text);
+  const referenceUploadPhrase = hasReferenceUploadPhrase(text);
+  const referenceSignal = hasReferenceIntent(text) || referenceUploadPhrase;
+
+  if (explicitDeferral) {
+    const markAttachedAsReference =
+      referenceSignal ||
+      (hasVisualAttachments && hasReferenceIntent(text)) ||
+      referenceUploadPhrase;
+    const refIds = markAttachedAsReference
+      ? params.currentAttachments.map((a) => a.mediaId)
+      : [];
+    return {
+      route: 'reply',
+      reason: isBn
+        ? 'আপনি অপেক্ষা করতে বা পরবর্তী মেসেজের কথা বলেছেন — এখনই এডিট শুরু না করে রেফারেন্স ও তথ্য মনে রাখছি।'
+        : 'Deferred editing requested — remembering context/media and waiting for your next message.',
+      useFootage: false,
+      referenceOnly: markAttachedAsReference,
+      deferredReference: true,
+      editExisting: false,
+      referenceMediaIds: refIds,
+      usedAiClassifier: false,
+    };
+  }
+
+  if (
+    params.currentAttachments.length > 0 &&
+    referenceUploadPhrase &&
+    !PURE_MOTION_SWITCH_RE.test(text) &&
+    !EDIT_ACTION_VERB_RE.test(text) &&
+    !hasFootageUseIntent(text) &&
+    !hasHybridIntent(text)
+  ) {
+    return {
+      route: 'reply',
+      reason: isBn
+        ? 'রেফারেন্স মিডিয়া বিশ্লেষণ করে মনে রাখছি — আপনার মূল ক্লিপ বা স্ক্রিপ্টের জন্য অপেক্ষা করছি।'
+        : 'Reference media detected without an edit command — analyzing and remembering it while waiting for your footage or script.',
+      useFootage: false,
+      referenceOnly: true,
+      deferredReference: true,
+      editExisting: false,
+      referenceMediaIds: params.currentAttachments.map((a) => a.mediaId),
+      usedAiClassifier: false,
+    };
+  }
 
   // Respect Settings toggle ("Use my uploaded media automatically")
   if (!params.useMediaEnabled) {
@@ -177,8 +337,8 @@ export async function routeTurn(
     };
   }
 
-  // Rule 1: No video/image attachments in this turn and no existing media edit in project
-  if (!hasVisualAttachments && !hasExistingMediaVideo) {
+  // Rule 1: No video/image attachments in this turn and no existing media edit or prior uploaded footage in project
+  if (!hasVisualAttachments && !hasExistingMediaVideo && !hasPriorTimelineMedia) {
     if (isPureQuestionOrGreeting(text)) {
       return {
         route: 'reply',
@@ -204,13 +364,34 @@ export async function routeTurn(
   }
 
   // Rule 2: Explicit style reference intent when visual attachments are provided
-  if (hasVisualAttachments && hasReferenceIntent(text)) {
-    const referenceMediaIds = pickReferenceIdsFromText(text, visualAttachments);
+  if (hasVisualAttachments && referenceSignal) {
+    const localRefIds = pickReferenceIdsFromText(text, visualAttachments);
+    const mergedRefIds = Array.from(
+      new Set([...priorReferenceIds, ...localRefIds])
+    );
+    const hasNewTimelineFootage = visualAttachments.some(
+      (a) => !localRefIds.includes(a.mediaId)
+    );
     const hasTimelineFootage =
-      visualAttachments.some((a) => !referenceMediaIds.includes(a.mediaId)) ||
-      (hasExistingMediaVideo && !PURE_MOTION_SWITCH_RE.test(text));
+      hasNewTimelineFootage ||
+      ((hasExistingMediaVideo || hasPriorTimelineMedia) &&
+        !PURE_MOTION_SWITCH_RE.test(text));
 
     if (!hasTimelineFootage) {
+      if (!PURE_MOTION_SWITCH_RE.test(text) && !EDIT_ACTION_VERB_RE.test(text)) {
+        return {
+          route: 'reply',
+          reason: isBn
+            ? 'রেফারেন্স স্টাইল বিশ্লেষণ করে মনে রাখছি — এখন আপনার ক্লিপ বা স্ক্রিপ্ট পাঠান।'
+            : 'Analyzing attachment as style reference and waiting for your footage or script.',
+          useFootage: false,
+          referenceOnly: true,
+          deferredReference: true,
+          editExisting: false,
+          referenceMediaIds: mergedRefIds,
+          usedAiClassifier: false,
+        };
+      }
       return {
         route: 'motion',
         reason: isBn
@@ -219,12 +400,13 @@ export async function routeTurn(
         useFootage: false,
         referenceOnly: true,
         editExisting: false,
-        referenceMediaIds,
+        referenceMediaIds: mergedRefIds,
         usedAiClassifier: false,
       };
     }
 
     const hybrid = hasHybridIntent(text);
+    const shouldEditExisting = !hasNewTimelineFootage && hasExistingMediaVideo;
     return {
       route: hybrid ? 'hybrid' : 'media',
       reason: hybrid
@@ -232,11 +414,11 @@ export async function routeTurn(
         : 'Applying reference video style to your timeline footage (reference clip excluded from timeline).',
       useFootage: true,
       referenceOnly: true,
-      editExisting: !visualAttachments.some((a) => !referenceMediaIds.includes(a.mediaId)) && hasExistingMediaVideo,
-      ...(hasExistingMediaVideo && !visualAttachments.some((a) => !referenceMediaIds.includes(a.mediaId))
+      editExisting: shouldEditExisting,
+      ...(shouldEditExisting && latestMediaVideoId
         ? { targetMediaVideoId: latestMediaVideoId }
         : {}),
-      referenceMediaIds,
+      referenceMediaIds: mergedRefIds,
       usedAiClassifier: false,
     };
   }
@@ -250,7 +432,12 @@ export async function routeTurn(
         useFootage: false,
         referenceOnly: true,
         editExisting: false,
-        referenceMediaIds: visualAttachments.map((a) => a.mediaId),
+        referenceMediaIds: Array.from(
+          new Set([
+            ...priorReferenceIds,
+            ...visualAttachments.map((a) => a.mediaId),
+          ])
+        ),
         usedAiClassifier: false,
       };
     }
@@ -288,14 +475,14 @@ export async function routeTurn(
         useFootage: true,
         referenceOnly: false,
         editExisting: false,
-        referenceMediaIds: [],
+        referenceMediaIds: Array.from(priorReferenceIds),
         usedAiClassifier: false,
       };
     }
   }
 
-  // Rule 5: Follow-up turn without new visual attachments when a media edit exists
-  if (!hasVisualAttachments && hasExistingMediaVideo) {
+  // Rule 5: Follow-up turn without new visual attachments when a media edit OR prior deferred project footage exists
+  if (!hasVisualAttachments && (hasExistingMediaVideo || hasPriorTimelineMedia)) {
     if (PURE_MOTION_SWITCH_RE.test(text)) {
       return {
         route: 'motion',
@@ -320,13 +507,13 @@ export async function routeTurn(
       };
     }
 
-    if (
-      mediaVideoIsLatest &&
-      (EDIT_ACTION_VERB_RE.test(text) ||
-        hasFootageUseIntent(text) ||
-        hasHybridIntent(text) ||
-        params.currentAttachments.some((a) => a.kind === 'audio'))
-    ) {
+    const actionTriggered =
+      EDIT_ACTION_VERB_RE.test(text) ||
+      hasFootageUseIntent(text) ||
+      hasHybridIntent(text) ||
+      hasAudioAttachments;
+
+    if (hasExistingMediaVideo && mediaVideoIsLatest && actionTriggered) {
       const hybrid = hasHybridIntent(text);
       return {
         route: hybrid ? 'hybrid' : 'media',
@@ -337,7 +524,22 @@ export async function routeTurn(
         referenceOnly: false,
         editExisting: true,
         targetMediaVideoId: latestMediaVideoId,
-        referenceMediaIds: [],
+        referenceMediaIds: Array.from(priorReferenceIds),
+        usedAiClassifier: false,
+      };
+    }
+
+    if (!hasExistingMediaVideo && hasPriorTimelineMedia && actionTriggered) {
+      const hybrid = hasHybridIntent(text);
+      return {
+        route: hybrid ? 'hybrid' : 'media',
+        reason: hybrid
+          ? 'Combining your previously uploaded footage with motion-graphics intro/outro.'
+          : 'Editing your previously uploaded footage with your new instructions/audio.',
+        useFootage: true,
+        referenceOnly: false,
+        editExisting: false,
+        referenceMediaIds: Array.from(priorReferenceIds),
         usedAiClassifier: false,
       };
     }
@@ -355,13 +557,13 @@ export async function routeTurn(
         modelName: params.modelName,
         backupModelName: params.backupModelName,
         systemInstruction:
-          'Classify the user turn for a video studio. Options: "media" (edit/assemble user footage/photos), "hybrid" (user footage + motion graphics titles/intro/outro/CTA), "motion" (2D animated motion graphics without raw footage, or using attachment only as style reference), "reply" (general chat/question). Return JSON only: {"route":"media"|"hybrid"|"motion"|"reply","reason":"short 1-sentence reason"}.',
+          'Classify the user turn for a video studio. Options: "media" (edit/assemble user footage/photos), "hybrid" (user footage + motion graphics titles/intro/outro/CTA), "motion" (2D animated motion graphics without raw footage), "reply" (general chat, question, waiting for next message, "don\'t edit yet", or reference-only media saved for later). If user asks to wait or provides reference-only files without requesting immediate video generation, ALWAYS choose "reply". Return JSON only: {"route":"media"|"hybrid"|"motion"|"reply","reason":"short 1-sentence reason"}.',
         contents: [
           {
             role: 'user',
             parts: [
               {
-                text: `User message: "${text}"\nAttachments in turn: ${attachmentSummary}\nLatest video in project is media edit: ${mediaVideoIsLatest}`,
+                text: `User message: "${text}"\nAttachments in turn: ${attachmentSummary}\nPrior uploaded footage in project: ${hasPriorTimelineMedia}\nLatest video in project is media edit: ${mediaVideoIsLatest}`,
               },
             ],
           },
@@ -413,11 +615,14 @@ export async function routeTurn(
         usedBackup: classifierRes.usedBackup,
       };
 
+      const isReplyRef = picked === 'reply' && referenceSignal;
       return {
         route: picked,
         reason,
         useFootage: picked === 'media' || picked === 'hybrid',
-        referenceOnly: picked === 'motion' && hasVisualAttachments,
+        referenceOnly:
+          (picked === 'motion' && hasVisualAttachments) || isReplyRef,
+        ...(isReplyRef ? { deferredReference: true } : {}),
         editExisting:
           (picked === 'media' || picked === 'hybrid') &&
           !hasVisualAttachments &&
@@ -426,9 +631,14 @@ export async function routeTurn(
           ? { targetMediaVideoId: latestMediaVideoId }
           : {}),
         referenceMediaIds:
-          picked === 'motion' && hasVisualAttachments
-            ? visualAttachments.map((a) => a.mediaId)
-            : [],
+          (picked === 'motion' && hasVisualAttachments) || isReplyRef
+            ? Array.from(
+                new Set([
+                  ...priorReferenceIds,
+                  ...visualAttachments.map((a) => a.mediaId),
+                ])
+              )
+            : Array.from(priorReferenceIds),
         usedAiClassifier: true,
         usage,
       };
@@ -447,7 +657,19 @@ export async function routeTurn(
       useFootage: true,
       referenceOnly: false,
       editExisting: false,
-      referenceMediaIds: [],
+      referenceMediaIds: Array.from(priorReferenceIds),
+      usedAiClassifier: false,
+    };
+  }
+
+  if (!hasExistingMediaVideo && hasPriorTimelineMedia) {
+    return {
+      route: 'media',
+      reason: 'Assembling your previously uploaded project footage.',
+      useFootage: true,
+      referenceOnly: false,
+      editExisting: false,
+      referenceMediaIds: Array.from(priorReferenceIds),
       usedAiClassifier: false,
     };
   }
@@ -461,7 +683,7 @@ export async function routeTurn(
     referenceOnly: false,
     editExisting: mediaVideoIsLatest,
     ...(mediaVideoIsLatest ? { targetMediaVideoId: latestMediaVideoId } : {}),
-    referenceMediaIds: [],
+    referenceMediaIds: Array.from(priorReferenceIds),
     usedAiClassifier: false,
   };
 }

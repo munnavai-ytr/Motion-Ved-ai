@@ -14,6 +14,7 @@ import { useVisualViewportHeight } from '@/hooks/use-visual-viewport';
 import { buildMultimodalTurnParts } from '@/lib/agent/context';
 import {
   buildLocalGreetingReply,
+  hasDeferredOrReferenceIntent,
   isBengaliText,
   isBuildIntent,
   isPureGreeting,
@@ -102,6 +103,7 @@ import type {
   AssistantTextMessage,
   AttachmentRef,
   ChatMessage,
+  ComposerForcedMode,
   ErrorMessage,
   FormatPreference,
   KitVideoMessage,
@@ -175,6 +177,8 @@ interface PendingBusyRetryTask {
   mediaRecords: MediaRecord[];
   userMessageId: string;
   route?: RouteTurnResult;
+  replyMode?: 'default' | 'deferred_reference' | 'chat_only';
+  suppressAutoBuild?: boolean;
   existingIntroMsg?: AssistantTextMessage | null;
   nextAutoAttempt: number;
   retryAt: number;
@@ -791,7 +795,11 @@ function WorkspaceShell() {
       userPrompt: string,
       mediaRecords: MediaRecord[],
       userMessageId: string,
-      options?: { autoBusyAttempt?: number }
+      options?: {
+        autoBusyAttempt?: number;
+        replyMode?: 'default' | 'deferred_reference' | 'chat_only';
+        suppressAutoBuild?: boolean;
+      }
     ) => Promise<void>) | null
   >(null);
 
@@ -837,7 +845,11 @@ function WorkspaceShell() {
           task.userPrompt,
           task.mediaRecords,
           task.userMessageId,
-          { autoBusyAttempt: task.nextAutoAttempt }
+          {
+            autoBusyAttempt: task.nextAutoAttempt,
+            replyMode: task.replyMode,
+            suppressAutoBuild: task.suppressAutoBuild,
+          }
         );
       }
     };
@@ -855,7 +867,8 @@ function WorkspaceShell() {
   const dispatchUserTurnImmediate = useCallback(
     async (
       content: string,
-      attachments: Array<Omit<MediaRecord, 'projectId'>>
+      attachments: Array<Omit<MediaRecord, 'projectId'>>,
+      forcedMode: ComposerForcedMode = 'agent'
     ): Promise<boolean> => {
       if (!effectiveApiKey) {
         return false;
@@ -929,6 +942,10 @@ function WorkspaceShell() {
         type: 'user_text',
         content,
         ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
+        ...(forcedMode !== 'agent' ? { forcedMode } : {}),
+        ...(forcedMode === 'reference' && attachmentRefs.length > 0
+          ? { referenceMediaIds: attachmentRefs.map((a) => a.mediaId) }
+          : {}),
       });
 
       const updatedHistory: ChatMessage[] = [...existingMessages, userMsg];
@@ -936,7 +953,11 @@ function WorkspaceShell() {
 
       await refreshProjectsList();
 
-      if (fullMediaRecords.length === 0 && isPureGreeting(content)) {
+      if (
+        fullMediaRecords.length === 0 &&
+        (forcedMode === 'agent' || forcedMode === 'chat') &&
+        isPureGreeting(content)
+      ) {
         const greetingReply = await addMessage({
           projectId: targetProject.id,
           type: 'assistant_text',
@@ -970,7 +991,9 @@ function WorkspaceShell() {
 
       if (
         fullMediaRecords.length === 0 &&
+        (forcedMode === 'agent' || forcedMode === 'motion') &&
         !content.includes('?') &&
+        !hasDeferredOrReferenceIntent(content) &&
         planIsFresherThanMedia &&
         isBuildIntent(
           content,
@@ -1023,10 +1046,28 @@ function WorkspaceShell() {
           currentAttachments: attachmentRefs,
           messages: existingMessages,
           useMediaEnabled: useMedia,
+          forcedMode,
           apiKey: effectiveApiKey,
           modelName: effectiveModel,
           backupModelName: effectiveBackupModel || undefined,
         });
+
+        if (
+          route.route === 'reply' &&
+          route.referenceMediaIds.length > 0 &&
+          userMsg.type === 'user_text'
+        ) {
+          const updatedUserMsg: UserTextMessage = {
+            ...userMsg,
+            referenceMediaIds: route.referenceMediaIds,
+          };
+          await updateMessage(updatedUserMsg);
+          if (activeProjectIdRef.current === targetProjectCaptured.id) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === updatedUserMsg.id ? updatedUserMsg : m))
+            );
+          }
+        }
 
         if (route.route === 'media' || route.route === 'hybrid') {
           if (executeMediaTurnRef.current) {
@@ -1042,13 +1083,24 @@ function WorkspaceShell() {
           return;
         }
 
+        const replyMode: 'default' | 'deferred_reference' | 'chat_only' =
+          route.deferredReference || forcedMode === 'reference'
+            ? 'deferred_reference'
+            : forcedMode === 'chat'
+              ? 'chat_only'
+              : 'default';
+
         if (executeDirectorTurnRef.current) {
           await executeDirectorTurnRef.current(
             targetProjectCaptured,
             existingMessages,
             content,
             fullMediaRecords,
-            userMsg.id
+            userMsg.id,
+            {
+              replyMode,
+              suppressAutoBuild: replyMode !== 'default',
+            }
           );
         }
       })();
@@ -1076,7 +1128,11 @@ function WorkspaceShell() {
       userPrompt: string,
       mediaRecords: MediaRecord[] = [],
       userMessageId: string = createDbId(),
-      options?: { autoBusyAttempt?: number }
+      options?: {
+        autoBusyAttempt?: number;
+        replyMode?: 'default' | 'deferred_reference' | 'chat_only';
+        suppressAutoBuild?: boolean;
+      }
     ) => {
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -1188,6 +1244,7 @@ function WorkspaceShell() {
           userPrompt,
           currentTurnParts,
           currentAttachmentSummaryLines: attachmentSummaryLines,
+          replyMode: options?.replyMode,
           signal: controller.signal,
           onPhase: (phase, detail) => {
             if (controller.signal.aborted) return;
@@ -1547,7 +1604,11 @@ function WorkspaceShell() {
               setMessages(messagesAfterPlan);
             }
 
-            if (autoBuild && startVideoBuildRef.current) {
+            if (
+              autoBuild &&
+              !options?.suppressAutoBuild &&
+              startVideoBuildRef.current
+            ) {
               const startText = isBengaliText(userPrompt)
                 ? 'আপনার ভিডিও তৈরি করছি…'
                 : 'Building your video…';
@@ -1587,6 +1648,8 @@ function WorkspaceShell() {
               userPrompt,
               mediaRecords,
               userMessageId,
+              replyMode: options?.replyMode,
+              suppressAutoBuild: options?.suppressAutoBuild,
               nextAutoAttempt: currentAutoAttempt + 1,
               isBengali: isBengaliText(userPrompt),
             });
@@ -1700,7 +1763,8 @@ function WorkspaceShell() {
               window.setTimeout(() => {
                 void dispatchUserTurnImmediate(
                   nextQueued.text,
-                  nextQueued.attachments
+                  nextQueued.attachments,
+                  nextQueued.forcedMode
                 );
               }, 0);
             }
@@ -1848,17 +1912,38 @@ function WorkspaceShell() {
 
         // Gather user media records (filter out prior rendered MP4 outputs/thumbnails)
         const renderedArtifactIds = new Set<string>();
+        const historicalReferenceIds = new Set<string>(route.referenceMediaIds);
         for (const m of conversationMessages) {
           if (isMediaVideoMessage(m)) {
             renderedArtifactIds.add(m.mediaBlobKey);
             if (m.thumbnailMediaKey) {
               renderedArtifactIds.add(m.thumbnailMediaKey);
             }
+          } else if (m.type === 'user_text' && m.referenceMediaIds) {
+            for (const refId of m.referenceMediaIds) {
+              historicalReferenceIds.add(refId);
+            }
           }
         }
 
+        const effectiveRoute: RouteTurnResult =
+          historicalReferenceIds.size > route.referenceMediaIds.length
+            ? {
+                ...route,
+                referenceMediaIds: Array.from(historicalReferenceIds),
+              }
+            : route;
+
+        const hasNewVisuals = newMediaRecords.some(
+          (rec) => rec.kind === 'video' || rec.kind === 'image'
+        );
         let combinedRecords: MediaRecord[] = [...newMediaRecords];
-        if (route.editExisting || combinedRecords.length === 0) {
+        if (
+          route.editExisting ||
+          combinedRecords.length === 0 ||
+          !hasNewVisuals ||
+          historicalReferenceIds.size > 0
+        ) {
           const allProjectMedia = await listProjectMedia(targetProject.id);
           const priorInputs = allProjectMedia.filter(
             (rec) => !renderedArtifactIds.has(rec.id)
@@ -1892,7 +1977,7 @@ function WorkspaceShell() {
           apiKey: effectiveApiKey,
           modelName: effectiveModel,
           backupModelName: effectiveBackupModel || undefined,
-          route,
+          route: effectiveRoute,
           existingMediaVideo,
           signal: controller.signal,
           onStep: (stepId: RunStepId, status, detail, label) => {
@@ -2208,7 +2293,8 @@ function WorkspaceShell() {
               window.setTimeout(() => {
                 void dispatchUserTurnImmediate(
                   nextQueued.text,
-                  nextQueued.attachments
+                  nextQueued.attachments,
+                  nextQueued.forcedMode
                 );
               }, 0);
             }
@@ -2239,7 +2325,8 @@ function WorkspaceShell() {
 
   const handleSendMessage = async (
     content: string,
-    attachments: Array<Omit<MediaRecord, 'projectId'>>
+    attachments: Array<Omit<MediaRecord, 'projectId'>>,
+    forcedMode: ComposerForcedMode = 'agent'
   ): Promise<boolean> => {
     if (!effectiveApiKey) {
       return false;
@@ -2256,6 +2343,7 @@ function WorkspaceShell() {
         id: createDbId(),
         text: content,
         attachments,
+        ...(forcedMode !== 'agent' ? { forcedMode } : {}),
         createdAt: Date.now(),
         status: 'queued',
       };
@@ -2264,7 +2352,7 @@ function WorkspaceShell() {
     }
 
     clearBusyRetryState();
-    return dispatchUserTurnImmediate(content, attachments);
+    return dispatchUserTurnImmediate(content, attachments, forcedMode);
   };
 
   const handleCancelQueued = (draftId: string) => {
@@ -2278,7 +2366,11 @@ function WorkspaceShell() {
     const target = queuedDrafts.find((d) => d.id === draftId);
     if (!target) return;
     setQueuedDrafts((prev) => prev.filter((d) => d.id !== draftId));
-    void dispatchUserTurnImmediate(target.text, target.attachments);
+    void dispatchUserTurnImmediate(
+      target.text,
+      target.attachments,
+      target.forcedMode
+    );
   };
 
   const handleRetryAssistantTurn = (assistantMessageId: string) => {
@@ -2333,11 +2425,13 @@ function WorkspaceShell() {
         attachmentIds.length > 0
           ? await getMediaRecordsByIds(attachmentIds)
           : [];
+      const retryForcedMode = userMsg.forcedMode ?? 'agent';
       const route = await routeTurn({
         userText: userMsg.content,
         currentAttachments: userMsg.attachments ?? [],
         messages: historyPrior,
         useMediaEnabled: useMedia,
+        forcedMode: retryForcedMode,
         apiKey: effectiveApiKey,
         modelName: effectiveModel,
         backupModelName: effectiveBackupModel || undefined,
@@ -2353,12 +2447,22 @@ function WorkspaceShell() {
         );
         return;
       }
+      const replyMode: 'default' | 'deferred_reference' | 'chat_only' =
+        route.deferredReference || retryForcedMode === 'reference'
+          ? 'deferred_reference'
+          : retryForcedMode === 'chat'
+            ? 'chat_only'
+            : 'default';
       await executeDirectorTurn(
         activeProject,
         historyPrior,
         userMsg.content,
         mediaRecords,
-        userMsg.id
+        userMsg.id,
+        {
+          replyMode,
+          suppressAutoBuild: replyMode !== 'default',
+        }
       );
     })();
   };
@@ -2443,6 +2547,7 @@ function WorkspaceShell() {
       if (
         mediaRecords.length === 0 &&
         !retryPromptText.includes('?') &&
+        !hasDeferredOrReferenceIntent(retryPromptText) &&
         isBuildIntent(
           retryPromptText,
           latestActivePlanMsg ? latestActivePlanMsg.plan : null
@@ -2480,11 +2585,19 @@ function WorkspaceShell() {
         return;
       }
 
+      const replyMode: 'default' | 'deferred_reference' | 'chat_only' =
+        route.deferredReference ? 'deferred_reference' : 'default';
+
       await executeDirectorTurn(
         activeProject,
         messagesWithoutError,
         retryPromptText,
-        mediaRecords
+        mediaRecords,
+        createDbId(),
+        {
+          replyMode,
+          suppressAutoBuild: replyMode !== 'default',
+        }
       );
     })();
   };

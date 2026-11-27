@@ -7,11 +7,13 @@ export const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;
 
 export const VIDEO_FORMAT_ENUM = ['9:16', '16:9', '1:1'] as const;
 
+export const MAX_PLAN_DURATION_SECONDS = 300;
+
 export const DURATION_LIMITS: Record<VideoType, { min: number; max: number }> = {
-  Title: { min: 3, max: 6 },
-  'Lower third': { min: 4, max: 8 },
-  'Short ad': { min: 10, max: 30 },
-  Explainer: { min: 20, max: 60 },
+  Title: { min: 3, max: 30 },
+  'Lower third': { min: 4, max: 30 },
+  'Short ad': { min: 10, max: MAX_PLAN_DURATION_SECONDS },
+  Explainer: { min: 20, max: MAX_PLAN_DURATION_SECONDS },
 };
 
 export const PlanPaletteSchema = z.object({
@@ -50,7 +52,7 @@ export const PlanSceneSchema = z.object({
     .number()
     .finite()
     .min(1.5, 'scene duration must be at least 1.5s')
-    .max(15, 'scene duration must be at most 15s'),
+    .max(60, 'scene duration must be at most 60s'),
   purpose: z.string().trim().min(1, 'scene.purpose is required').max(200),
   onScreenText: z
     .array(
@@ -80,7 +82,7 @@ export const PlanSchema = z.object({
   scenes: z
     .array(PlanSceneSchema)
     .min(1, 'plan must have at least 1 scene')
-    .max(8, 'plan can have at most 8 scenes'),
+    .max(20, 'plan can have at most 20 scenes'),
   audio: PlanAudioInputSchema.nullable().optional(),
 });
 

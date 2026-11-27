@@ -18,13 +18,17 @@ import {
   formatZodErrors,
   GEMINI_DIRECTOR_RESPONSE_SCHEMA,
   getTotalDuration,
+  MAX_PLAN_DURATION_SECONDS,
   normalizeDirectorPayload,
   roundDuration,
   validatePlanTotalDuration,
   type DirectorOutput,
   type RawPlanAudio,
 } from '@/lib/ai/plan-schema';
-import { isBengaliText } from '@/lib/agent/intent';
+import {
+  isBengaliText,
+  parseTargetDurationSeconds,
+} from '@/lib/agent/intent';
 import {
   buildDirectorContextMessage,
   buildDirectorEditRepairPrompt,
@@ -61,6 +65,7 @@ export interface DirectorTurnInput {
   userPrompt: string;
   currentTurnParts?: GeminiContentPart[];
   currentAttachmentSummaryLines?: string[];
+  replyMode?: 'default' | 'deferred_reference' | 'chat_only';
   signal?: AbortSignal;
   onPhase?: (phase: 'design' | 'check' | 'repair', detail?: string) => void;
   onStatus?: (event: GeminiStatusEvent | null) => void;
@@ -132,36 +137,8 @@ function reconcileSceneIds(
   });
 }
 
-const BENGALI_DIGITS = '০১২৩৪৫৬৭৮৯';
-
-function normalizeDigits(text: string): string {
-  return text.replace(/[০-৯]/g, (d) => String(BENGALI_DIGITS.indexOf(d)));
-}
-
 function extractTargetDurationFromText(text: string): number | null {
-  const normalized = normalizeDigits(text)
-    // Ignore relative delta phrases like "by 2 seconds"
-    .replace(
-      /\b(?:by|plus|minus)\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|s(?![a-zA-Z]))/gi,
-      ' '
-    )
-    // Ignore single-scene duration edits like "scene 2 to 3s"
-    .replace(
-      /(?:scene|সিন)\s*\d+\s*(?:to|at|for|=|:)?\s*\d+(?:\.\d+)?\s*(?:seconds?|secs?|s(?![a-zA-Z])|সেকেন্ড(?:ের)?)/gi,
-      ' '
-    );
-
-  const regex =
-    /(\d+(?:\.\d+)?)\s*(?:-|\s)*(?:seconds?|secs?|s(?![a-zA-Z])|সেকেন্ড(?:ের)?)/gi;
-
-  let lastMatch: number | null = null;
-  for (const match of normalized.matchAll(regex)) {
-    const num = Number(match[1]);
-    if (Number.isFinite(num) && num > 0) {
-      lastMatch = roundDuration(num);
-    }
-  }
-  return lastMatch;
+  return parseTargetDurationSeconds(text, MAX_PLAN_DURATION_SECONDS, 1);
 }
 
 function detectTargetDurationSeconds(
@@ -316,6 +293,7 @@ function validateDirectorOutput(
     hasCurrentPlan?: boolean;
     hasExistingVideo?: boolean;
     currentSpec?: VideoSpec | null;
+    replyMode?: 'default' | 'deferred_reference' | 'chat_only';
   }
 ): ValidateDirectorResult {
   let parsedJson: unknown;
@@ -333,6 +311,37 @@ function validateDirectorOutput(
     options?.currentSpec,
     isBn
   );
+
+  if (options?.replyMode === 'deferred_reference') {
+    const obj =
+      normalizedJson && typeof normalizedJson === 'object' && !Array.isArray(normalizedJson)
+        ? (normalizedJson as Record<string, unknown>)
+        : null;
+    const rawMsg =
+      obj && typeof obj.message === 'string' && obj.message.trim().length > 0
+        ? obj.message.trim()
+        : obj && typeof obj.text === 'string' && obj.text.trim().length > 0
+          ? obj.text.trim()
+          : '';
+    if (obj && obj.kind === 'reply' && rawMsg) {
+      return { valid: true, output: { kind: 'reply', text: rawMsg } };
+    }
+    return {
+      valid: false,
+      errors: [
+        'User asked to defer editing or uploaded reference-only media. Return ONLY kind "reply" confirming the reference is noted and waiting for the next message, with plan: null and opsJson: null.',
+      ],
+    };
+  }
+
+  if (options?.replyMode === 'chat_only' && editCandidate.matched) {
+    return {
+      valid: false,
+      errors: [
+        'Cannot use kind "edit" in @Chat mode. Return kind "reply" for discussion/scriptwriting or kind "plan" for planning only.',
+      ],
+    };
+  }
 
   if (editCandidate.matched) {
     if (!options?.hasExistingVideo && !options?.hasCurrentPlan) {
@@ -518,6 +527,7 @@ export async function runDirectorTurn(
     userPrompt: input.userPrompt,
     currentAttachmentSummaryLines: input.currentAttachmentSummaryLines,
     targetDurationSeconds,
+    replyMode: input.replyMode,
   });
 
   const baseDebugContext: DebugInfo['requestContext'] = {
@@ -595,6 +605,7 @@ export async function runDirectorTurn(
         hasCurrentPlan: Boolean(input.currentPlan),
         hasExistingVideo: Boolean(input.hasExistingVideo),
         currentSpec: input.currentSpec,
+        replyMode: input.replyMode,
       }
     );
 
@@ -713,6 +724,7 @@ export async function runDirectorTurn(
         hasCurrentPlan: Boolean(input.currentPlan),
         hasExistingVideo: Boolean(input.hasExistingVideo),
         currentSpec: input.currentSpec,
+        replyMode: input.replyMode,
       }
     );
 
@@ -766,6 +778,36 @@ export async function runDirectorTurn(
           text: isBn
             ? 'আমি ওই পরিবর্তনটি ঠিকভাবে বুঝতে পারিনি। কোন সিন বা কোন রঙ পরিবর্তন করতে চান বলুন।'
             : 'I could not understand that change. Tell me which scene or color to change.',
+        },
+        warnings: repairValidation.errors,
+        debugInfo: {
+          modelName: answeringModel,
+          requestedModelName: input.modelName,
+          usedBackupModel,
+          usedStructuredSchema,
+          repaired: true,
+          timestamp: new Date().toISOString(),
+          requestContext: baseDebugContext,
+          rawModelOutput,
+          repairModelOutput: repairCall.text,
+          validationErrors: [
+            ...firstValidation.errors,
+            ...repairValidation.errors,
+          ],
+          usageMetadata: totalUsage,
+        },
+      };
+    }
+
+    if (input.replyMode === 'deferred_reference') {
+      const isBn = isBengaliText(input.userPrompt);
+      return {
+        ok: true,
+        output: {
+          kind: 'reply',
+          text: isBn
+            ? 'আপনার রেফারেন্স মিডিয়া বিশ্লেষণ করে মনে রাখা হয়েছে। পরবর্তী মেসেজে আপনার স্ক্রিপ্ট, ছবি বা নির্দেশনা দিন—আমি তখন এডিট শুরু করব।'
+            : 'I have analyzed and remembered your reference media. Send your script, photos, or instructions in the next message whenever you are ready.',
         },
         warnings: repairValidation.errors,
         debugInfo: {

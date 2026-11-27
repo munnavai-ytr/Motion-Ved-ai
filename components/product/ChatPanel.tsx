@@ -26,6 +26,7 @@ import {
 import type {
   AgentRun,
   ChatMessage,
+  ComposerForcedMode,
   ErrorMessage,
   FormatPreference,
   MediaRecord,
@@ -72,7 +73,8 @@ interface ChatPanelProps {
   onCancelBusyRetry?: () => void;
   onSendMessage: (
     content: string,
-    attachments: Array<Omit<MediaRecord, 'projectId'>>
+    attachments: Array<Omit<MediaRecord, 'projectId'>>,
+    forcedMode?: ComposerForcedMode
   ) => Promise<boolean>;
   onStopThinking: () => void;
   onCancelQueued: (draftId: string) => void;
@@ -97,6 +99,75 @@ const COMPOSER_FORMAT_OPTIONS: ReadonlyArray<{
   { value: '1:1', label: '1:1', hint: 'Square' },
   { value: 'auto', label: 'Auto', hint: 'AI decides' },
 ];
+
+const COMPOSER_MODE_OPTIONS: ReadonlyArray<{
+  mode: ComposerForcedMode;
+  emoji: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    mode: 'agent',
+    emoji: '🤖',
+    label: '@Agent',
+    description: 'Default: Smart auto-detection',
+  },
+  {
+    mode: 'editor',
+    emoji: '🎬',
+    label: '@Editor',
+    description: 'Force video/audio editing pipeline',
+  },
+  {
+    mode: 'reference',
+    emoji: '👁️',
+    label: '@Reference',
+    description: 'Mark attached media as reference/inspiration only',
+  },
+  {
+    mode: 'motion',
+    emoji: '🎨',
+    label: '@Motion',
+    description: 'Force motion-graphics code generation',
+  },
+  {
+    mode: 'chat',
+    emoji: '💬',
+    label: '@Chat',
+    description: 'Discussion, scriptwriting, and planning only',
+  },
+];
+
+interface MentionMatch {
+  start: number;
+  end: number;
+  query: string;
+}
+
+function detectMentionAtCursor(
+  value: string,
+  cursorPos: number | null
+): MentionMatch | null {
+  if (cursorPos === null || cursorPos < 0) return null;
+  const beforeCursor = value.slice(0, cursorPos);
+  const match = /(^|\s)@([a-zA-Z]*)$/.exec(beforeCursor);
+  if (!match) return null;
+  const query = match[2] ?? '';
+  const atIndex = cursorPos - query.length - 1;
+  if (atIndex < 0) return null;
+  return {
+    start: atIndex,
+    end: cursorPos,
+    query: query.toLowerCase(),
+  };
+}
+
+function getComposerModeOption(mode?: ComposerForcedMode) {
+  return (
+    COMPOSER_MODE_OPTIONS.find((opt) => opt.mode === mode) ??
+    COMPOSER_MODE_OPTIONS[0]
+  );
+}
 
 function AssistantProse({
   messageId,
@@ -253,6 +324,9 @@ export function ChatPanel({
   const [sending, setSending] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [formatMenuOpen, setFormatMenuOpen] = useState(false);
+  const [forcedMode, setForcedMode] = useState<ComposerForcedMode>('agent');
+  const [mentionMatch, setMentionMatch] = useState<MentionMatch | null>(null);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [pendingAttachments, setPendingAttachments] = useState<
     PendingAttachment[]
   >([]);
@@ -268,6 +342,7 @@ export function ChatPanel({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const formatMenuRef = useRef<HTMLDivElement | null>(null);
+  const composerBoxRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef(true);
@@ -298,6 +373,21 @@ export function ChatPanel({
     }
   }, [focusComposerSignal]);
 
+  const filteredModeOptions = mentionMatch
+    ? COMPOSER_MODE_OPTIONS.filter((opt) => {
+        if (!mentionMatch.query) return true;
+        return (
+          opt.mode.includes(mentionMatch.query) ||
+          opt.label.toLowerCase().includes(mentionMatch.query)
+        );
+      })
+    : [];
+  const mentionMenuOpen = mentionMatch !== null && filteredModeOptions.length > 0;
+  const clampedMentionIndex = mentionMenuOpen
+    ? Math.min(activeMentionIndex, filteredModeOptions.length - 1)
+    : 0;
+  const activeModeMeta = getComposerModeOption(forcedMode);
+
   useEffect(() => {
     if (!formatMenuOpen) return;
 
@@ -323,6 +413,23 @@ export function ChatPanel({
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [formatMenuOpen]);
+
+  useEffect(() => {
+    if (!mentionMenuOpen) return;
+
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && composerBoxRef.current?.contains(target)) {
+        return;
+      }
+      setMentionMatch(null);
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [mentionMenuOpen]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     isPinnedToBottomRef.current = true;
@@ -418,9 +525,47 @@ export function ChatPanel({
   };
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setInput(e.target.value);
+    const nextValue = e.target.value;
+    setInput(nextValue);
     resizeTextarea(e.target);
+
+    const detected = detectMentionAtCursor(nextValue, e.target.selectionStart);
+    setMentionMatch(detected);
+    if (detected) {
+      setActiveMentionIndex(0);
+      setMenuOpen(false);
+      setFormatMenuOpen(false);
+    }
   };
+
+  const handleSelectComposerMode = useCallback(
+    (mode: ComposerForcedMode) => {
+      let nextCaretPos: number | null = null;
+      if (mentionMatch) {
+        const before = input.slice(0, mentionMatch.start);
+        const after = input.slice(mentionMatch.end);
+        const stripped =
+          before.endsWith(' ') && after.startsWith(' ')
+            ? `${before}${after.slice(1)}`
+            : `${before}${after}`;
+        setInput(stripped);
+        nextCaretPos = before.length;
+      }
+      setForcedMode(mode);
+      setMentionMatch(null);
+      setActiveMentionIndex(0);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        resizeTextarea(el);
+        if (nextCaretPos !== null) {
+          el.setSelectionRange(nextCaretPos, nextCaretPos);
+        }
+      });
+    },
+    [input, mentionMatch]
+  );
 
   const enqueueFiles = useCallback(
     (files: File[]) => {
@@ -572,11 +717,14 @@ export function ChatPanel({
     if (!hasDraftToSend || sending || hasProcessingAttachments) return;
 
     const attachmentsToSend = [...readyAttachments];
+    const modeToSend = forcedMode;
     setSending(true);
     try {
-      const accepted = await onSendMessage(trimmed, attachmentsToSend);
+      const accepted = await onSendMessage(trimmed, attachmentsToSend, modeToSend);
       if (accepted) {
         setInput('');
+        setForcedMode('agent');
+        setMentionMatch(null);
         setPendingAttachments([]);
         if (textareaRef.current) {
           textareaRef.current.style.height = 'auto';
@@ -590,6 +738,42 @@ export function ChatPanel({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionMenuOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveMentionIndex(
+          (prev) => (prev + 1) % filteredModeOptions.length
+        );
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveMentionIndex(
+          (prev) =>
+            (prev - 1 + filteredModeOptions.length) %
+            filteredModeOptions.length
+        );
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionMatch(null);
+        return;
+      }
+      if (
+        (e.key === 'Enter' || e.key === 'Tab') &&
+        !e.shiftKey &&
+        !e.nativeEvent.isComposing
+      ) {
+        e.preventDefault();
+        const picked = filteredModeOptions[clampedMentionIndex];
+        if (picked) {
+          handleSelectComposerMode(picked.mode);
+        }
+        return;
+      }
+    }
+
     if (isMobile) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -612,11 +796,21 @@ export function ChatPanel({
 
   const renderMessageItem = (message: ChatMessage) => {
     switch (message.type) {
-      case 'user_text':
+      case 'user_text': {
+        const msgMode =
+          message.forcedMode && message.forcedMode !== 'agent'
+            ? getComposerModeOption(message.forcedMode)
+            : null;
         return (
           <div key={message.id} className="flex justify-end">
             <div className="flex max-w-[85%] flex-col items-end gap-2">
               <div className="rounded-[16px] rounded-br-[4px] bg-accent px-4 py-2.5 text-sm leading-relaxed text-accent-fg space-y-2.5">
+                {msgMode && (
+                  <div className="inline-flex items-center gap-1 rounded-md bg-black/15 px-2 py-0.5 text-[11px] font-medium">
+                    <span aria-hidden="true">{msgMode.emoji}</span>
+                    <span>{msgMode.label}</span>
+                  </div>
+                )}
                 {message.content.trim().length > 0 && (
                   <p dir="auto" className="whitespace-pre-wrap break-words">
                     {message.content}
@@ -633,6 +827,7 @@ export function ChatPanel({
             </div>
           </div>
         );
+      }
 
       case 'system_notice':
         return (
@@ -869,9 +1064,20 @@ export function ChatPanel({
               </div>
             )}
 
-            {queuedDrafts.map((draft) => (
+            {queuedDrafts.map((draft) => {
+              const queuedMode =
+                draft.forcedMode && draft.forcedMode !== 'agent'
+                  ? getComposerModeOption(draft.forcedMode)
+                  : null;
+              return (
               <div key={draft.id} className="flex justify-end">
                 <div className="max-w-[85%] rounded-[16px] rounded-br-[4px] border border-accent/40 bg-accent/80 px-4 py-2.5 text-sm text-accent-fg space-y-2">
+                  {queuedMode && (
+                    <div className="inline-flex items-center gap-1 rounded-md bg-black/15 px-2 py-0.5 text-[11px] font-medium">
+                      <span aria-hidden="true">{queuedMode.emoji}</span>
+                      <span>{queuedMode.label}</span>
+                    </div>
+                  )}
                   {draft.text && (
                     <p dir="auto" className="whitespace-pre-wrap break-words">
                       {draft.text}
@@ -914,7 +1120,8 @@ export function ChatPanel({
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
 
             <div ref={scrollEndRef} />
           </div>
@@ -935,7 +1142,79 @@ export function ChatPanel({
       )}
 
       <div className="shrink-0 border-t border-border bg-surface-1 px-3 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
-        <div className="relative rounded-[18px] border border-border bg-surface-2 focus-within:border-accent">
+        <div
+          ref={composerBoxRef}
+          className="relative rounded-[18px] border border-border bg-surface-2 focus-within:border-accent"
+        >
+          <AnimatePresence>
+            {mentionMenuOpen && (
+              <motion.div
+                id="composer-mention-menu"
+                role="listbox"
+                aria-label="Select AI routing mode"
+                initial={
+                  reducedMotion
+                    ? { opacity: 1 }
+                    : { opacity: 0, scale: 0.96, y: 6 }
+                }
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={
+                  reducedMotion
+                    ? { opacity: 0 }
+                    : { opacity: 0, scale: 0.96, y: 4 }
+                }
+                transition={{ duration: reducedMotion ? 0 : 0.14 }}
+                style={{ transformOrigin: 'bottom left' }}
+                className="absolute bottom-full left-0 right-0 sm:right-auto sm:w-[336px] z-50 mb-2 max-h-[55dvh] overflow-y-auto overscroll-contain rounded-[14px] border border-border bg-surface-1 p-1.5 shadow-2xl"
+              >
+                <div className="px-2.5 py-1 text-[11px] font-medium text-text-muted">
+                  Choose mode
+                </div>
+                {filteredModeOptions.map((opt, idx) => {
+                  const isHighlighted = idx === clampedMentionIndex;
+                  const isCurrent = forcedMode === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      id={`mention-opt-${opt.mode}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isHighlighted}
+                      onMouseEnter={() => setActiveMentionIndex(idx)}
+                      onClick={() => handleSelectComposerMode(opt.mode)}
+                      className={cn(
+                        'flex w-full min-h-[44px] items-center justify-between gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                        isHighlighted
+                          ? 'bg-accent/14 text-text'
+                          : 'text-text-secondary hover:bg-surface-2 hover:text-text'
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-surface-2 text-sm"
+                        >
+                          {opt.emoji}
+                        </span>
+                        <span className="flex min-w-0 flex-col">
+                          <span className="truncate text-xs font-semibold text-text">
+                            {opt.label}
+                          </span>
+                          <span className="truncate text-[11px] text-text-muted">
+                            {opt.description}
+                          </span>
+                        </span>
+                      </span>
+                      {isCurrent && (
+                        <Check className="h-4 w-4 shrink-0 text-accent" />
+                      )}
+                    </button>
+                  );
+                })}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <AttachmentMenu
             open={menuOpen}
             onClose={() => setMenuOpen(false)}
@@ -943,6 +1222,28 @@ export function ChatPanel({
             onFilesSelected={enqueueFiles}
             disabled={sending}
           />
+
+          {forcedMode !== 'agent' && (
+            <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-[8px] border border-accent/35 bg-accent/12 px-2 py-0.5 text-xs font-semibold text-accent">
+                  <span aria-hidden="true">{activeModeMeta.emoji}</span>
+                  <span>{activeModeMeta.label}</span>
+                </span>
+                <span className="truncate text-[11px] text-text-muted">
+                  {activeModeMeta.description}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setForcedMode('agent')}
+                aria-label={`Clear ${activeModeMeta.label} mode`}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-text-muted hover:bg-surface-1 hover:text-text transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           <AttachmentTray
             items={pendingAttachments}
@@ -955,6 +1256,7 @@ export function ChatPanel({
               type="button"
               onClick={() => {
                 setFormatMenuOpen(false);
+                setMentionMatch(null);
                 setMenuOpen((prev) => !prev);
               }}
               aria-label={menuOpen ? 'Close attachment menu' : 'Add attachment'}
@@ -975,6 +1277,7 @@ export function ChatPanel({
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
+                  setMentionMatch(null);
                   setFormatMenuOpen((prev) => !prev);
                 }}
                 aria-label="Video aspect ratio format"
@@ -1069,8 +1372,19 @@ export function ChatPanel({
               onChange={handleChange}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="Describe your video..."
+              placeholder={
+                forcedMode !== 'agent'
+                  ? `${activeModeMeta.label} active — type @ for modes...`
+                  : 'Describe your video or type @ for modes...'
+              }
               aria-label="Message composer"
+              aria-expanded={mentionMenuOpen}
+              aria-controls={mentionMenuOpen ? 'composer-mention-menu' : undefined}
+              aria-activedescendant={
+                mentionMenuOpen && filteredModeOptions[clampedMentionIndex]
+                  ? `mention-opt-${filteredModeOptions[clampedMentionIndex].mode}`
+                  : undefined
+              }
               className="min-h-[44px] max-h-[148px] flex-1 resize-none bg-transparent px-1.5 py-2.5 text-sm leading-[22px] text-text placeholder:text-text-muted focus:outline-none"
             />
 

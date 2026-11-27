@@ -1,3 +1,4 @@
+import { parseTargetDurationSeconds } from '@/lib/agent/intent';
 import {
   buildThinkingConfig,
   type GeminiContent,
@@ -319,9 +320,55 @@ function buildSystemPrompt(analysis: MediaAnalysis | null): string {
   return sections.join('\n\n');
 }
 
+function resolvePrimaryAudioTimingItem(
+  mediaItems: MediaItem[],
+  analysis: MediaAnalysis | null,
+  referenceIds: ReadonlyArray<string>
+): { mediaId: string; duration: number; role: string } | null {
+  const refSet = new Set(referenceIds);
+  const analysisById = new Map(
+    (analysis?.items ?? []).map((item) => [item.mediaId, item])
+  );
+  const candidates = mediaItems
+    .map((item, idx) => ({ item, id: resolveMediaId(item, idx) }))
+    .filter(
+      ({ item, id }) =>
+        !refSet.has(id) &&
+        item.kind === 'audio' &&
+        typeof item.duration === 'number' &&
+        Number.isFinite(item.duration) &&
+        item.duration > 0
+    );
+
+  if (candidates.length === 0) return null;
+
+  const voiceover = candidates.find(
+    ({ id }) => analysisById.get(id)?.audioRole === 'voiceover'
+  );
+  if (voiceover) {
+    return {
+      mediaId: voiceover.id,
+      duration: voiceover.item.duration!,
+      role: 'voiceover',
+    };
+  }
+
+  const nonSfx = candidates.find(
+    ({ id }) => analysisById.get(id)?.audioRole !== 'sfx'
+  );
+  const chosen = nonSfx ?? candidates[0];
+  return {
+    mediaId: chosen.id,
+    duration: chosen.item.duration!,
+    role: analysisById.get(chosen.id)?.audioRole ?? 'audio',
+  };
+}
+
 function buildUserPrompt(
   effectiveRequest: string,
-  input: GenerateEditSpecInput
+  input: GenerateEditSpecInput,
+  primaryAudio: { mediaId: string; duration: number; role: string } | null,
+  hasExplicitUserDuration: boolean
 ): string {
   const referenceSet = new Set(input.referenceMediaIds ?? []);
   const mediaTable = buildMediaSummaryTable(
@@ -331,9 +378,19 @@ function buildUserPrompt(
   );
   const sections: string[] = [
     `USER REQUEST:\n${effectiveRequest}`,
-    `TARGET SETTINGS:\n- format: ${input.format}\n- targetSeconds: ${input.targetSeconds}\n- language: ${input.language}\n- allowHybridMG: ${input.allowHybridMG !== false ? 'yes (use MGTrack only if branding/intro/outro/CTA helps)' : 'no (omit MGTracks)'}`,
+    `TARGET SETTINGS:\n- format: ${input.format}\n- targetSeconds: ${input.targetSeconds} (max ${MAX_TIMELINE_SECONDS}s)\n- language: ${input.language}\n- allowHybridMG: ${input.allowHybridMG !== false ? 'yes (use MGTrack only if branding/intro/outro/CTA helps)' : 'no (omit MGTracks)'}`,
     `UPLOADED MEDIA SUMMARY:\n${mediaTable}`,
   ];
+
+  if (primaryAudio && !hasExplicitUserDuration) {
+    const syncedTotal = Math.min(
+      MAX_TIMELINE_SECONDS,
+      Math.max(1, Math.ceil(primaryAudio.duration))
+    );
+    sections.push(
+      `AUDIO/VOICEOVER TIMING SYNC:\n- Primary ${primaryAudio.role} track "${primaryAudio.mediaId}" duration is ${primaryAudio.duration.toFixed(2)}s.\n- Set totalSeconds to ${syncedTotal} and distribute VideoTrack / image trim & cut durations proportionally across the timeline to match this voice/audio timing.`
+    );
+  }
 
   if (referenceSet.size > 0) {
     sections.push(
@@ -462,10 +519,36 @@ export async function generateEditSpec(
   const tokens: EditDirectorTokens = { prompt: 0, output: 0, thinking: 0 };
   let calls = 0;
 
+  const explicitPromptSeconds = parseTargetDurationSeconds(
+    input.userRequest,
+    MAX_TIMELINE_SECONDS,
+    1
+  );
+  const primaryAudio = resolvePrimaryAudioTimingItem(
+    input.mediaItems,
+    input.analysis,
+    input.referenceMediaIds ?? []
+  );
+  const hasExplicitUserDuration = explicitPromptSeconds !== null;
+  const effectiveTargetSeconds = hasExplicitUserDuration
+    ? explicitPromptSeconds
+    : primaryAudio
+      ? Math.min(MAX_TIMELINE_SECONDS, Math.max(1, Math.ceil(primaryAudio.duration)))
+      : Math.min(
+          MAX_TIMELINE_SECONDS,
+          Math.max(1, Number.isFinite(input.targetSeconds) ? input.targetSeconds : 15)
+        );
+  const adjustToAudioTiming = Boolean(primaryAudio && !hasExplicitUserDuration);
+
+  const normalizedInput: GenerateEditSpecInput = {
+    ...input,
+    targetSeconds: effectiveTargetSeconds,
+  };
+
   let effectiveRequest = input.userRequest.trim();
   if (shouldEnrichRequest(effectiveRequest)) {
     const enriched = enrichRequest(effectiveRequest, input.analysis, {
-      targetSeconds: input.targetSeconds,
+      targetSeconds: effectiveTargetSeconds,
       format: input.format,
       language: input.language,
     });
@@ -477,7 +560,12 @@ export async function generateEditSpec(
   }
 
   const systemInstruction = buildSystemPrompt(input.analysis);
-  const userMessage = buildUserPrompt(effectiveRequest, input);
+  const userMessage = buildUserPrompt(
+    effectiveRequest,
+    normalizedInput,
+    primaryAudio,
+    hasExplicitUserDuration
+  );
   const responseSchema = getEditDirectorResponseSchema();
   const thinkingConfig = buildThinkingConfig(modelName);
 
@@ -500,7 +588,7 @@ export async function generateEditSpec(
     responseMimeType: 'application/json',
     responseSchema,
     temperature: 0.7,
-    maxOutputTokens: 3000,
+    maxOutputTokens: 4096,
     thinkingConfig,
     onStatus: input.onGeminiStatus,
     signal,
@@ -543,7 +631,11 @@ export async function generateEditSpec(
     }
 
     const { brief, specCandidate } = extractBriefAndSpecInput(parsed);
-    const filled = fillTrackDefaults(specCandidate, mediaMeta);
+    const filled = fillTrackDefaults(specCandidate, mediaMeta, {
+      targetSeconds: effectiveTargetSeconds,
+      adjustToAudioTiming,
+      referenceMediaIds: input.referenceMediaIds,
+    });
     const filledRecord = isRecord(filled.rawSpec) ? filled.rawSpec : undefined;
     const normalized = normalizeEditSpec(filled.rawSpec);
     if (!normalized.ok) {
@@ -634,7 +726,8 @@ export async function generateEditSpec(
       }));
     invalidSliceText = JSON.stringify({
       format: firstEval.filledSpecCandidate.format ?? input.format,
-      totalSeconds: firstEval.filledSpecCandidate.totalSeconds ?? input.targetSeconds,
+      totalSeconds:
+        firstEval.filledSpecCandidate.totalSeconds ?? effectiveTargetSeconds,
       invalidTracks,
     });
   }
@@ -664,7 +757,7 @@ export async function generateEditSpec(
     responseMimeType: 'application/json',
     responseSchema,
     temperature: 0.4,
-    maxOutputTokens: 3000,
+    maxOutputTokens: 4096,
     thinkingConfig,
     onStatus: input.onGeminiStatus,
     signal,

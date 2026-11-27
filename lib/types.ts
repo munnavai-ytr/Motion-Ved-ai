@@ -16,6 +16,13 @@ export type ThemePreference = 'system' | 'dark' | 'light';
 
 export type ExportMode = 'standard' | 'compatibility';
 
+export type ComposerForcedMode =
+  | 'agent'
+  | 'editor'
+  | 'reference'
+  | 'motion'
+  | 'chat';
+
 export type PlanFont = 'sans' | 'serif' | 'mono';
 
 export type PlanStatus = 'draft' | 'approved' | 'superseded';
@@ -153,6 +160,7 @@ export interface QueuedMessageDraft {
   id: string;
   text: string;
   attachments: Array<Omit<MediaRecord, 'projectId'>>;
+  forcedMode?: ComposerForcedMode;
   createdAt: number;
   status: 'queued' | 'paused_failed';
 }
@@ -286,6 +294,8 @@ export interface UserTextMessage extends BaseMessage {
   type: 'user_text';
   content: string;
   attachments?: AttachmentRef[];
+  forcedMode?: ComposerForcedMode;
+  referenceMediaIds?: string[];
 }
 
 export interface AssistantEditUndoState {

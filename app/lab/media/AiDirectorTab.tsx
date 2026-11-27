@@ -606,7 +606,7 @@ export function AiDirectorTab({
               <input
                 type="range"
                 min={5}
-                max={120}
+                max={300}
                 step={1}
                 value={targetSeconds}
                 onChange={(e) => setTargetSeconds(Number(e.target.value))}

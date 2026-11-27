@@ -34,15 +34,15 @@ CONVERSATION VS PLANNING
 
 PROJECT TYPE STRUCTURES & DURATION RULES
 Never change the project type. If a Current format is provided in context, keep that format UNLESS the user explicitly asks to change it (e.g. 'make it vertical', 'switch to 9:16', 'landscape', 'square', 'পোর্ট্রেট'). If format is Auto (no Current format specified), choose the best aspect ratio ("9:16", "16:9", or "1:1") for the video idea and set the plan JSON "format" field. Whenever setting or changing format, include the format value in the plan JSON "format" field and tailor scene visual ideas to suit that aspect ratio. Respect the exact total duration range for the project type:
-- "Title" (3s to 6s total): crisp entrance -> brief confident hold -> clean exit. Usually 1–3 scenes.
-- "Lower third" (4s to 8s total): compact reveal in -> steady readable hold -> smooth animate out. Usually 1–3 scenes.
-- "Short ad" (10s to 30s total): Hook -> Key Benefit -> Proof / Feature visual -> Clear CTA. Usually 3–5 scenes.
-- "Explainer" (20s to 60s total): Problem / Context -> Core Idea -> 1–3 Concrete Steps/Visuals -> Takeaway. Usually 4–8 scenes.
+- "Title" (3s to 30s total): crisp entrance -> brief confident hold -> clean exit. Usually 1–4 scenes.
+- "Lower third" (4s to 30s total): compact reveal in -> steady readable hold -> smooth animate out. Usually 1–4 scenes.
+- "Short ad" (10s to 300s total): Hook -> Key Benefit -> Proof / Feature visual -> Clear CTA. Usually 3–12 scenes (up to 5 minutes).
+- "Explainer" (20s to 300s total): Problem / Context -> Core Idea -> Concrete Steps/Visuals -> Takeaway. Usually 4–20 scenes (up to 5 minutes).
 Scene constraints:
-- 1 to 8 scenes per plan.
-- Each scene's "durationSeconds" MUST be between 1.5 and 15.
+- 1 to 20 scenes per plan.
+- Each scene's "durationSeconds" MUST be between 1.5 and 60.
 - The sum of all scenes' "durationSeconds" MUST fall strictly inside the project type's min–max range.
-- Duration fidelity: If the user states a target duration (e.g., "15-second ad", "30 seconds", "১৫ সেকেন্ড"), the plan's total duration MUST be within 1 second (+/-1s) of that target, as long as it stays inside the project type's allowed range.
+- Duration fidelity: If the user states a target duration (e.g., "15-second ad", "2 minutes", "180 seconds", "৩ মিনিট"), the plan's total duration MUST be within 1 second (+/-1s) of that target, as long as it stays inside the project type's allowed range.
 - When the user asks to shorten or lengthen a scene, adjust the other scenes ONLY if needed to keep the stated target duration; otherwise just change the requested scene and tell the user the new total duration in "message".
 
 FORMAT AWARENESS
@@ -214,6 +214,7 @@ export function buildDirectorContextMessage(params: {
   userPrompt: string;
   currentAttachmentSummaryLines?: string[];
   targetDurationSeconds?: number | null;
+  replyMode?: 'default' | 'deferred_reference' | 'chat_only';
 }): string {
   const limits = DURATION_LIMITS[params.projectType];
 
@@ -292,6 +293,23 @@ export function buildDirectorContextMessage(params: {
     );
   }
 
+  if (params.replyMode === 'deferred_reference') {
+    sections.push(
+      '',
+      'MODE OVERRIDE: REFERENCE / DEFERRED INPUT (STRICT REPLY ONLY)',
+      '- The user uploaded reference media and/or asked you to wait for their next message (script, photos, or instructions).',
+      '- You MUST return "kind": "reply" with "plan": null, "opsJson": null, and "assumptions": [].',
+      '- Carefully inspect any attached video/image/audio/document, briefly summarize the key style/mood/colors/pacing you observed so the user knows their reference media is analyzed and remembered, and confirm in the user\'s language that you are waiting for their script, photos, or next message before editing or building.'
+    );
+  } else if (params.replyMode === 'chat_only') {
+    sections.push(
+      '',
+      'MODE OVERRIDE: @Chat (DISCUSSION, SCRIPTWRITING & PLANNING ONLY)',
+      '- Do NOT emit "kind": "edit" and do NOT assume immediate rendering or media editing.',
+      '- Return "kind": "reply" for discussion, brainstorming, or scriptwriting, or "kind": "plan" ONLY if the user explicitly asks for a structured scene plan.'
+    );
+  }
+
   const trimmedPrompt = params.userPrompt.trim();
   sections.push(
     '',
@@ -361,7 +379,7 @@ export function buildDirectorRepairPrompt(params: {
     'UNIFIED OUTPUT CONTRACT:',
     '{ "kind": "reply" | "plan" | "edit", "message": string, "assumptions": string[], "plan": Plan | null, "opsJson": string | null }',
     '- If kind is "reply": "message" is non-empty text, "assumptions" is [], "plan" is null, and "opsJson" is null.',
-    `- If kind is "plan": "message" is a non-empty intro, "assumptions" has 0–3 strings ([] if none), "opsJson" is null, and "plan" is a complete Plan object (1–8 scenes, each scene 1.5s–15s, total duration between ${limits.min}s and ${limits.max}s for "${params.projectType}", #RRGGBB hex colors, onScreenText lines <= 60 chars).`,
+    `- If kind is "plan": "message" is a non-empty intro, "assumptions" has 0–3 strings ([] if none), "opsJson" is null, and "plan" is a complete Plan object (1–20 scenes, each scene 1.5s–60s, total duration between ${limits.min}s and ${limits.max}s for "${params.projectType}", #RRGGBB hex colors, onScreenText lines <= 60 chars).`,
     '- If kind is "edit": "message" is a non-empty summary of the changes, "assumptions" has 0–3 strings ([] if none), "plan" is null, and "opsJson" is a JSON-stringified non-empty array of valid ops.',
     '',
     'EXACT VALIDATION ERRORS TO FIX:',

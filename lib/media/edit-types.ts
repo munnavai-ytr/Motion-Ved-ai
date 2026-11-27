@@ -306,9 +306,16 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+export interface FillTrackDefaultsOptions {
+  targetSeconds?: number;
+  adjustToAudioTiming?: boolean;
+  referenceMediaIds?: ReadonlyArray<string>;
+}
+
 export function fillTrackDefaults(
   rawSpec: unknown,
-  mediaMeta: Record<string, MediaMetaEntry>
+  mediaMeta: Record<string, MediaMetaEntry>,
+  options?: FillTrackDefaultsOptions
 ): FillTrackDefaultsResult {
   const warnings: string[] = [];
   let parsed: unknown = rawSpec;
@@ -327,21 +334,66 @@ export function fillTrackDefaults(
 
   const rawTracks: unknown[] = parsed.tracks;
   const nextSpec: Record<string, unknown> = { ...parsed };
+  const refSet = new Set(options?.referenceMediaIds ?? []);
+
+  const audioTrackDurations: number[] = [];
+  for (const [id, entry] of Object.entries(mediaMeta)) {
+    if (
+      !refSet.has(id) &&
+      entry.kind === 'audio' &&
+      typeof entry.duration === 'number' &&
+      Number.isFinite(entry.duration) &&
+      entry.duration > 0
+    ) {
+      audioTrackDurations.push(Math.min(MAX_TIMELINE_SECONDS, Math.ceil(entry.duration)));
+    }
+  }
+  const fallbackAudioTotal =
+    audioTrackDurations.length > 0 ? Math.max(...audioTrackDurations) : undefined;
+
   const rawTotal = nextSpec.totalSeconds;
   const hasValidTotal =
     typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal > 0;
-  const totalForSlot = hasValidTotal
-    ? Math.min(rawTotal as number, MAX_TIMELINE_SECONDS)
-    : 15;
+  const explicitTarget =
+    typeof options?.targetSeconds === 'number' &&
+    Number.isFinite(options.targetSeconds) &&
+    options.targetSeconds > 0
+      ? Math.min(options.targetSeconds, MAX_TIMELINE_SECONDS)
+      : undefined;
+
+  const totalForSlot =
+    explicitTarget !== undefined && options?.adjustToAudioTiming
+      ? explicitTarget
+      : hasValidTotal
+        ? Math.min(rawTotal as number, MAX_TIMELINE_SECONDS)
+        : explicitTarget ?? fallbackAudioTotal ?? 15;
+
+  if (options?.adjustToAudioTiming && explicitTarget !== undefined) {
+    if (!hasValidTotal || Math.abs((rawTotal as number) - explicitTarget) > 0.75) {
+      nextSpec.totalSeconds = roundTime(explicitTarget);
+      warnings.push(`Synced totalSeconds to ${roundTime(explicitTarget)}s audio timing.`);
+    } else {
+      nextSpec.totalSeconds = roundTime(Math.min(rawTotal as number, MAX_TIMELINE_SECONDS));
+    }
+  } else if (hasValidTotal && (rawTotal as number) > MAX_TIMELINE_SECONDS) {
+    nextSpec.totalSeconds = MAX_TIMELINE_SECONDS;
+    warnings.push(`Clamped totalSeconds to maximum ${MAX_TIMELINE_SECONDS}s.`);
+  } else if (!hasValidTotal) {
+    nextSpec.totalSeconds = roundTime(totalForSlot);
+  }
 
   const videoTrackCount = rawTracks.filter(
     (t) => isRecord(t) && t.kind === 'video'
   ).length;
-  const slot = clampNumber(totalForSlot / Math.max(1, videoTrackCount), 1.5, 8);
+  const slot = clampNumber(
+    totalForSlot / Math.max(1, videoTrackCount),
+    1.5,
+    MAX_TIMELINE_SECONDS
+  );
 
   let runningTimelineSec = 0;
 
-  nextSpec.tracks = rawTracks.map((rawTrack, idx) => {
+  const mappedTracks = rawTracks.map((rawTrack, idx) => {
     if (!isRecord(rawTrack)) return rawTrack;
     const track: Record<string, unknown> = { ...rawTrack };
     const trackNum = idx + 1;
@@ -499,6 +551,141 @@ export function fillTrackDefaults(
     return track;
   });
 
+  // Proportionally scale video/image clip trims to align with audio/target timing when requested
+  if (options?.adjustToAudioTiming && videoTrackCount > 0) {
+    const mgDurTotal = mappedTracks.reduce((sum, t) => {
+      if (isRecord(t) && t.kind === 'mg' && typeof t.duration === 'number') {
+        return sum + t.duration;
+      }
+      return sum;
+    }, 0);
+
+    const visualBudget = Math.max(0.5, totalForSlot - mgDurTotal);
+    const videoIndices: number[] = [];
+    let currentVisualSum = 0;
+
+    mappedTracks.forEach((t, idx) => {
+      if (!isRecord(t) || t.kind !== 'video') return;
+      videoIndices.push(idx);
+      const spd = typeof t.speed === 'number' && t.speed > 0 ? t.speed : 1;
+      const inP = typeof t.inPoint === 'number' ? t.inPoint : 0;
+      const outP = typeof t.outPoint === 'number' ? t.outPoint : inP + 1;
+      currentVisualSum += Math.max(0.1, (outP - inP) / spd);
+    });
+
+    if (
+      videoIndices.length > 0 &&
+      currentVisualSum > 0 &&
+      Math.abs(currentVisualSum - visualBudget) > 0.75
+    ) {
+      const ratio = visualBudget / currentVisualSum;
+      let allocated = 0;
+      const desiredTimelineDurs: number[] = [];
+      const maxTimelineCaps: number[] = [];
+
+      for (const idx of videoIndices) {
+        const t = mappedTracks[idx] as Record<string, unknown>;
+        const mediaId = typeof t.mediaId === 'string' ? t.mediaId.trim() : '';
+        const meta = mediaId ? mediaMeta[mediaId] : undefined;
+        const isImageStill = meta?.kind === 'image';
+        const spd = typeof t.speed === 'number' && t.speed > 0 ? t.speed : 1;
+        const inP = typeof t.inPoint === 'number' ? t.inPoint : 0;
+        const outP = typeof t.outPoint === 'number' ? t.outPoint : inP + 1;
+        const curDur = Math.max(0.1, (outP - inP) / spd);
+
+        const maxDur =
+          !isImageStill &&
+          meta &&
+          typeof meta.duration === 'number' &&
+          Number.isFinite(meta.duration) &&
+          meta.duration > 0
+            ? meta.duration / spd
+            : MAX_TIMELINE_SECONDS;
+
+        const targetClipDur = clampNumber(curDur * ratio, 0.5, maxDur);
+        desiredTimelineDurs.push(targetClipDur);
+        maxTimelineCaps.push(maxDur);
+        allocated += targetClipDur;
+      }
+
+      // If video source caps left unallocated time and flexible tracks (e.g. images) remain, distribute proportionally
+      let remaining = visualBudget - allocated;
+      if (remaining > 0.5) {
+        const flexibleIndices = desiredTimelineDurs
+          .map((dur, i) => ({ i, headroom: Math.max(0, maxTimelineCaps[i] - dur) }))
+          .filter((x) => x.headroom > 0.1);
+        const totalHeadroom = flexibleIndices.reduce((s, x) => s + x.headroom, 0);
+        if (totalHeadroom > 0) {
+          for (const item of flexibleIndices) {
+            const add = Math.min(
+              item.headroom,
+              (item.headroom / totalHeadroom) * remaining
+            );
+            desiredTimelineDurs[item.i] += add;
+          }
+          remaining = Math.max(0, remaining - totalHeadroom);
+        }
+      }
+
+      videoIndices.forEach((trackIdx, pos) => {
+        const t = mappedTracks[trackIdx] as Record<string, unknown>;
+        const mediaId = typeof t.mediaId === 'string' ? t.mediaId.trim() : '';
+        const meta = mediaId ? mediaMeta[mediaId] : undefined;
+        const isImageStill = meta?.kind === 'image';
+        const knownDur =
+          !isImageStill &&
+          meta &&
+          typeof meta.duration === 'number' &&
+          Number.isFinite(meta.duration) &&
+          meta.duration > 0
+            ? meta.duration
+            : undefined;
+        const spd = typeof t.speed === 'number' && t.speed > 0 ? t.speed : 1;
+        const neededSourceSpan = desiredTimelineDurs[pos] * spd;
+
+        let inP = typeof t.inPoint === 'number' ? t.inPoint : 0;
+        let outP = inP + neededSourceSpan;
+        if (knownDur !== undefined && outP > knownDur) {
+          outP = knownDur;
+          inP = Math.max(0, knownDur - neededSourceSpan);
+        }
+        t.inPoint = roundTime(inP);
+        t.outPoint = roundTime(Math.max(inP + 0.1, outP));
+      });
+
+      // Recompute sequential startAt across visual & MG tracks sorted by original startAt
+      const sequentialIndices = mappedTracks
+        .map((t, idx) => ({
+          idx,
+          origStart: isRecord(t) && typeof t.startAt === 'number' ? t.startAt : idx,
+          isSeq: isRecord(t) && (t.kind === 'video' || t.kind === 'mg'),
+        }))
+        .filter((x) => x.isSeq)
+        .sort((a, b) => a.origStart - b.origStart);
+
+      let cursor = 0;
+      for (const item of sequentialIndices) {
+        const t = mappedTracks[item.idx] as Record<string, unknown>;
+        t.startAt = roundTime(cursor);
+        if (t.kind === 'video') {
+          const spd = typeof t.speed === 'number' && t.speed > 0 ? t.speed : 1;
+          const dur = Math.max(
+            0.1,
+            ((t.outPoint as number) - (t.inPoint as number)) / spd
+          );
+          cursor += dur;
+        } else if (t.kind === 'mg') {
+          cursor += typeof t.duration === 'number' ? t.duration : 2.5;
+        }
+      }
+
+      warnings.push(
+        `Adjusted clip trim allocations proportionally to fit ${roundTime(totalForSlot)}s audio timing.`
+      );
+    }
+  }
+
+  nextSpec.tracks = mappedTracks;
   return { rawSpec: nextSpec, warnings };
 }
 
